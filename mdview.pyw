@@ -61,6 +61,7 @@ CELL_PAD = 18
 QUOTE_LM = 30
 NATIVE_IMG = (".png", ".gif", ".ppm", ".pgm")   # tkinter 原生能读的格式
 PHOTO_CACHE_MAX = 64   # 一张解码后的图几 MB，换文件看不封顶会把内存吃掉
+MEASURE_CACHE_MAX = 200000   # 字宽缓存按“字体名+字符串”攒，一篇大表格约 7 千条
 
 # ---------------------------------------------------------------- 行内解析 ---
 
@@ -423,7 +424,8 @@ def parse_blocks(lines, doc):
         if m:
             emit_para()
             body = (m.group(2) or "").strip()
-            body = body.rstrip(" #").strip() if body.endswith("#") else body
+            # 只有“空格 + 一串 #”才是结尾标记，C# / F# 这种结尾不能剥
+            body = re.sub(r"[ \t]+#+[ \t]*$", "", body).strip()
             am = re.search(r"\{#([\w\-:.]+)\}$", body)
             anchor = None
             if am:
@@ -572,10 +574,10 @@ def flatten_list(items, doc, level):
             lines = [l[dd:] if l.strip() else "" for l in lines]
         checked = None
         for k, l in enumerate(lines):
-            cm = re.match(r"^\[([ xX])\][ \t]+(.*)$", l)
+            cm = re.match(r"^\[([ xX])\](?:[ \t]+(.*))?$", l)
             if cm:
                 checked = cm.group(1).lower() == "x"
-                lines[k] = cm.group(2)
+                lines[k] = cm.group(2) or ""
             break
         marker = ("%d." % it["start"]) if it["ordered"] \
             else BULLETS[min(level, len(BULLETS) - 1)]
@@ -839,6 +841,8 @@ class Viewer:
         key = (str(font), text)
         v = self._mw.get(key)
         if v is None:
+            if len(self._mw) > MEASURE_CACHE_MAX:
+                self._mw.clear()   # 连着翻多篇大表格文档会一直攒，封顶重来
             v = font.measure(text)
             self._mw[key] = v
         return v
@@ -1257,8 +1261,12 @@ class Viewer:
             k = 0
         self.enc = self.enc_list[(k + 1) % len(self.enc_list)]
         if self.path:
-            with open(self.path, "rb") as f:
-                data = f.read()
+            try:
+                with open(self.path, "rb") as f:
+                    data = f.read()
+            except OSError as e:
+                self.status.set("读取失败：%s" % e)
+                return
             try:
                 text = data.decode(self.enc)
             except (UnicodeDecodeError, LookupError):
@@ -2087,6 +2095,11 @@ class Viewer:
             self.do_find()
 
     def hide_find(self, event=None):
+        if self.find_job:
+            # 关条时那次还没跑的防抖搜索必须撤掉，否则 0.2 秒后它会把
+            # 高亮重新画回来，而条已经关了再也清不掉
+            self.root.after_cancel(self.find_job)
+            self.find_job = None
         self.findbar.pack_forget()
         self.text.tag_remove("found", "1.0", "end")
         self.text.tag_remove("found_cur", "1.0", "end")
@@ -2131,8 +2144,10 @@ class Viewer:
     def goto_hit(self, d):
         if not self.hits:
             self.do_find()
-        if not self.hits:
-            self.find_lbl.configure(text="没有找到")
+            if not self.hits:
+                self.find_lbl.configure(text="没有找到")
+                return
+            # do_find 末尾已经走到第一处，这里再 +1 就会跳过第 1 处
             return
         self.hit_pos = (self.hit_pos + d) % len(self.hits)
         t = self.text
@@ -2140,13 +2155,10 @@ class Viewer:
         idx = self.hits[self.hit_pos]
         end = "%s+%dc" % (idx, len(self.find_var.get()))
         t.tag_add("found_cur", idx, end)
-        line = max(int(idx.split(".")[0]) - 3, 1)
-        try:
-            top = int(t.index("@0,6").split(".")[0])
-        except (tk.TclError, ValueError):
-            top = 1
-        if abs(line - top) > 6:
-            t.yview_scroll(line - top, "units")
+        if t.dlineinfo(idx) is None:
+            # 命中在视口外。折行开着时“逻辑行差”不等于“显示行差”，
+            # 按行数 yview_scroll 会滚不够，交给 _scroll_to 按像素+显示行算。
+            self._scroll_to(max(int(idx.split(".")[0]) - 3, 1))
         self.find_lbl.configure(text="%d / %d" % (self.hit_pos + 1,
                                                   len(self.hits)))
 
